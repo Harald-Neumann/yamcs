@@ -122,6 +122,13 @@ public class Cop1TcPacketHandler extends AbstractTcDataLink implements VcUplinkH
     // Timer_Initial_Value (also known as ‘T1_Initial’) in milliseconds
     private long t1Initial;
 
+    /**
+     * If true, the timer is started when the link takes the frame for transmission (i.e. when the lower layer accepts
+     * it) instead of when the frame is queued for the link. This matters for links which hold frames back, e.g.
+     * half-duplex links waiting for an uplink window.
+     */
+    private boolean t1OnTransmit;
+
     // Transmission_Limit;
     int txLimit = 3;
 
@@ -180,6 +187,7 @@ public class Cop1TcPacketHandler extends AbstractTcDataLink implements VcUplinkH
         clcwStreamName = vmp.config.getString("clcwStream");
         this.initialClcwWait = 1000 * vmp.config.getInt("initialClcwWait", -1);
         this.t1Initial = 1000 * vmp.config.getInt("cop1T1", 3);
+        this.t1OnTransmit = vmp.config.getBoolean("cop1T1OnTransmit", false);
         this.txLimit = vmp.config.getInt("cop1TxLimit", 3);
         this.slidingWindowWidth = vmp.config.getInt("slidingWindowWidth", 10);
         if (vmp.mapId >= 0) {
@@ -236,6 +244,14 @@ public class Cop1TcPacketHandler extends AbstractTcDataLink implements VcUplinkH
         }
         if (qf.cf != null) {
             qf.cf.complete(null);
+        }
+        // encodeFrame encrypts the frame data in place (SDLS). Keep the data as it was before the first
+        // encoding, so that a retransmission encrypts the original data again instead of the ciphertext.
+        byte[] data = qf.tf.getData();
+        if (qf.unencodedData == null) {
+            qf.unencodedData = data.clone();
+        } else {
+            System.arraycopy(qf.unencodedData, 0, data, 0, data.length);
         }
         frameFactory.encodeFrame(qf.tf);
         // BC frames contain no command but we still count it as one item out
@@ -646,12 +662,17 @@ public class Cop1TcPacketHandler extends AbstractTcDataLink implements VcUplinkH
 
     private void sendBCDownstream() {
         bcOutReady = false;
-        startTimer();
+        if (!t1OnTransmit) {
+            startTimer();
+        }
 
         queueForDownstream(pendingBCFrame).handleAsync((v, t) -> {
             bcOutReady = true;
             if (t == null) {// E43
                 traceEvent("E43");
+                if (t1OnTransmit && state == 5) {
+                    startTimer();
+                }
                 if (state == 5) {
                     lookForDirective();
                 }
@@ -666,10 +687,16 @@ public class Cop1TcPacketHandler extends AbstractTcDataLink implements VcUplinkH
 
     private void sendADDownstream(QueuedFrame qf) {
         adOutReady = false;
-        startTimer();
+        if (!t1OnTransmit) {
+            startTimer();
+        }
         queueForDownstream(qf).handleAsync((v, t) -> {
             if (t == null) {//// E41
                 traceEvent("E41");
+                // the frame may already have been acknowledged (e.g. a retransmitted copy)
+                if (t1OnTransmit && sentQueueSize() > 0) {
+                    startTimer();
+                }
                 adOutReady = true;
                 if (state <= 2) {
                     lookForFDU();
@@ -711,6 +738,12 @@ public class Cop1TcPacketHandler extends AbstractTcDataLink implements VcUplinkH
         purgeWaitQueue();
         txCount = 1;
         suspendState = 0;
+        if (t1OnTransmit && timer != null) {
+            // Without cop1T1OnTransmit, queueing the first frame after the initialisation restarts the timer. With
+            // it, the timer only restarts when the link takes that frame, so a timer still running for the purged
+            // frames could expire in between and retransmit the new BC frame (or the new AD frames) at once.
+            timer.cancel(false);
+        }
     }
 
     private void doResume() {
@@ -743,11 +776,14 @@ public class Cop1TcPacketHandler extends AbstractTcDataLink implements VcUplinkH
                     if (state == 4) {
                         traceEvent("E1");
                         timer.cancel(true);
+                        // TCs may have been added to the wait queue while initialising
+                        lookForFDU();
                         changeState(1);
                     } else if (state == 5) {
                         traceEvent("E1");
                         timer.cancel(true);
                         pendingBCFrame = null;
+                        lookForFDU();
                         changeState(1);
                     } else {
                         if (nR == nnR) {// E1
@@ -1139,6 +1175,8 @@ public class Cop1TcPacketHandler extends AbstractTcDataLink implements VcUplinkH
         final TcTransferFrame tf;
         CompletableFuture<Void> cf;
         boolean toBeRetransmitted;
+        // frame data before the first encodeFrame, restored before each retransmission
+        byte[] unencodedData;
 
         public QueuedFrame(TcTransferFrame tf) {
             this.tf = tf;

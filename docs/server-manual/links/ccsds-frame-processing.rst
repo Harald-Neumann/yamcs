@@ -368,6 +368,9 @@ cop1T1 (integer)
 cop1TxLimit (integer)
     If COP-1 is enabled, this specifies the number of retransmissions for each un-acknowledged frame before suspending operations.
 
+cop1T1OnTransmit (boolean)
+    If COP-1 is enabled, this specifies when the ``cop1T1`` timer is started. If ``false``, the timer starts when a frame is queued for the link. If ``true``, it starts when the link takes the frame for transmission. Set it to ``true`` for links which hold frames back, for example a half-duplex link which only sends frames during uplink windows, so that the waiting time is not counted against ``cop1T1``. Default: ``false``
+
 slidingWindowWidth (integer)
     If COP-1 is enabled, this specifies the default value for the FOP_SLIDING_WINDOW_WIDTH (K). Default: ``10``
 

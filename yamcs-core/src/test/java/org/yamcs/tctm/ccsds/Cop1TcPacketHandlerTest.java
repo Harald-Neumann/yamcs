@@ -1,10 +1,14 @@
 package org.yamcs.tctm.ccsds;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +28,9 @@ import org.yamcs.commanding.PreparedCommand;
 import org.yamcs.events.EventProducerFactory;
 import org.yamcs.protobuf.Commanding.CommandHistoryAttribute;
 import org.yamcs.protobuf.Commanding.CommandId;
+import org.yamcs.security.sdls.SdlsSecurityAssociation.VerificationStatusCode;
+import org.yamcs.security.sdls.SecurityAssociationAes256Gcm128;
+import org.yamcs.security.sdls.StandardAuthMask;
 import org.yamcs.tctm.TcpTcDataLinkTest;
 import org.yamcs.tctm.ccsds.Cop1Monitor.AlertType;
 import org.yamcs.utils.TimeEncoding;
@@ -614,6 +621,239 @@ public class Cop1TcPacketHandlerTest {
 
         synchWithExecutor();
         assertEquals(8, errCount.get());
+    }
+
+    @Test
+    public void testT1RunsWhileFrameIsQueued() throws Exception {
+        fop1ph.setTimeoutType(0);
+        fop1ph.setT1Initial(100);
+        fop1ph.setTransmissionLimit(2);
+        fop1ph.setVs(3);
+        fop1ph.initiateAD(false).get();
+        verifyState(1);
+
+        // the frame is not taken by the link for longer than T1, but the timer runs anyway
+        fop1ph.sendCommand(makeTc(false, 100, 89, 800));
+        Thread.sleep(500);
+        assertEquals(2, fop1ph.getCop1Status().get().getTxCount());
+
+        // once the link takes it, the frame is sent twice
+        List<TcTransferFrame> l = getFrames(2, 1000);
+        assertEquals(2, l.size());
+        assertEquals(3, l.get(0).getVcFrameSeq());
+        assertEquals(3, l.get(1).getVcFrameSeq());
+        fop1ph.terminateAD().get();
+    }
+
+    @Test
+    public void testT1OnTransmit() throws Exception {
+        Map<String, Object> m = new HashMap<>();
+        m.put("spacecraftId", 6);
+        m.put("maxFrameLength", 1000);
+        m.put("errorDetection", "NONE");
+        Map<String, Object> vc0 = new HashMap<>();
+        vc0.put("vcId", 0);
+        vc0.put("service", "PACKET");
+        vc0.put("clcwStream", "clcw");
+        vc0.put("cop1T1OnTransmit", true);
+        m.put("virtualChannels", List.of(vc0));
+        var params = new TcManagedParameters(YConfiguration.wrap(m), null, null);
+
+        fop1ph = new Cop1TcPacketHandler("test", "test", params.getVcParams(0), executor);
+        fop1ph.addMonitor(monitor);
+        fop1ph.setCommandHistoryPublisher(new TcpTcDataLinkTest.MyCmdHistPublisher(new Semaphore(0)));
+        fop1ph.setDataAvailableSemaphore(dataAvailable);
+
+        fop1ph.setTimeoutType(0);
+        fop1ph.setT1Initial(100);
+        fop1ph.setTransmissionLimit(2);
+        fop1ph.setVs(3);
+        fop1ph.initiateAD(false).get();
+        verifyState(1);
+
+        // the frame waits for the link (e.g. for an uplink window) much longer than T1
+        fop1ph.sendCommand(makeTc(false, 100, 89, 800));
+        Thread.sleep(500);
+        assertEquals(0, monitor.alertSema.availablePermits());
+        verifyState(1);
+        assertEquals(1, fop1ph.getCop1Status().get().getTxCount());
+
+        // the timer starts when the link takes the frame
+        TcTransferFrame tf = fop1ph.getFrame();
+        assertNotNull(tf);
+        assertEquals(3, tf.getVcFrameSeq());
+
+        // no CLCW: after T1 the frame is retransmitted once more
+        List<TcTransferFrame> l = getFrames(1, 1000);
+        assertEquals(1, l.size());
+        assertEquals(3, l.get(0).getVcFrameSeq());
+
+        // acknowledged, back to normal
+        fop1ph.onCLCW(getCLCW(false, false, false, 4));
+        verifyState(1);
+        assertEquals(0, monitor.alertSema.availablePermits());
+        fop1ph.terminateAD().get();
+    }
+
+    @Test
+    public void testT1OnTransmitUnlockIsNotRetransmittedByTheTimerOfThePurgedFrames() throws Exception {
+        Map<String, Object> m = new HashMap<>();
+        m.put("spacecraftId", 6);
+        m.put("maxFrameLength", 1000);
+        m.put("errorDetection", "NONE");
+        Map<String, Object> vc0 = new HashMap<>();
+        vc0.put("vcId", 0);
+        vc0.put("service", "PACKET");
+        vc0.put("clcwStream", "clcw");
+        vc0.put("cop1T1OnTransmit", true);
+        m.put("virtualChannels", List.of(vc0));
+        var params = new TcManagedParameters(YConfiguration.wrap(m), null, null);
+
+        fop1ph = new Cop1TcPacketHandler("test", "test", params.getVcParams(0), executor);
+        fop1ph.addMonitor(monitor);
+        fop1ph.setCommandHistoryPublisher(new TcpTcDataLinkTest.MyCmdHistPublisher(new Semaphore(0)));
+        fop1ph.setDataAvailableSemaphore(dataAvailable);
+        fop1ph.setTimeoutType(0);
+        fop1ph.setT1Initial(300);
+        fop1ph.setTransmissionLimit(3);
+        fop1ph.setVs(3);
+        fop1ph.initiateAD(false).get();
+
+        // an AD frame goes out (its T1 starts), then FARM-1 reports lockout
+        fop1ph.sendCommand(makeTc(false, 100, 89, 800));
+        synchWithExecutor();
+        assertNotNull(fop1ph.getFrame());
+        fop1ph.onCLCW(getCLCW(true, false, false, 3));
+        assertTrue(monitor.alertSema.tryAcquire(1, 1, TimeUnit.SECONDS));
+        verifyState(6);
+
+        // Unlock, which waits for the link (uplink window) longer than the AD frame's T1 had left
+        fop1ph.initiateADWithUnlock().get();
+        Thread.sleep(500);
+        TcTransferFrame unlock = fop1ph.getFrame();
+        assertNotNull(unlock);
+        assertTrue(unlock.isCmdControl());
+        synchWithExecutor();
+        // no second Unlock queued right away
+        assertNull(fop1ph.getFrame());
+        assertEquals(1, fop1ph.getCop1Status().get().getTxCount());
+
+        // the Unlock's own T1 still works: no CLCW, retransmitted after T1
+        Thread.sleep(500);
+        TcTransferFrame retx = fop1ph.getFrame();
+        assertNotNull(retx);
+        assertTrue(retx.isCmdControl());
+        fop1ph.terminateAD().get();
+    }
+
+    @Test
+    public void testTcQueuedWhileInitialisingIsSentAfterClcw() throws Exception {
+        fop1ph.setTimeoutType(0);
+        fop1ph.setVs(3);
+        fop1ph.initiateAD(true);
+        verifyState(4);
+
+        // the TC waits in the wait queue while COP-1 waits for the first CLCW
+        PreparedCommand pc = makeTc(false, 100, 89, 100);
+        fop1ph.sendCommand(pc);
+        synchWithExecutor();
+
+        fop1ph.onCLCW(getCLCW(false, false, false, 3));
+        verifyState(1);
+
+        // it goes out without waiting for another TC
+        List<TcTransferFrame> l = getFrames(1, 1000);
+        assertEquals(1, l.size());
+        assertEquals(pc, l.get(0).getCommands().get(0));
+        assertEquals(3, l.get(0).getVcFrameSeq());
+    }
+
+    @Test
+    public void testTcQueuedWhileInitialisingWithVrIsSentAfterClcw() throws Exception {
+        fop1ph.setTimeoutType(0);
+        fop1ph.initiateADWithVR(3).get();
+        verifyState(5);
+        TcTransferFrame bcf = fop1ph.getFrame();
+        assertNotNull(bcf);
+        assertTrue(bcf.isCmdControl());
+
+        PreparedCommand pc = makeTc(false, 100, 89, 100);
+        fop1ph.sendCommand(pc);
+        synchWithExecutor();
+
+        fop1ph.onCLCW(getCLCW(false, false, false, 3));
+        verifyState(1);
+
+        List<TcTransferFrame> l = getFrames(1, 1000);
+        assertEquals(1, l.size());
+        assertEquals(pc, l.get(0).getCommands().get(0));
+    }
+
+    @Test
+    public void testSdlsRetransmissionEncryptsOriginalData() throws Exception {
+        byte[] key = new byte[32];
+        new java.util.Random(1).nextBytes(key);
+        short spi = 1;
+
+        Map<String, Object> m = new HashMap<>();
+        m.put("spacecraftId", 6);
+        m.put("maxFrameLength", 1000);
+        m.put("errorDetection", "NONE");
+        Map<String, Object> vc0 = new HashMap<>();
+        vc0.put("vcId", 0);
+        vc0.put("service", "PACKET");
+        vc0.put("clcwStream", "clcw");
+        m.put("virtualChannels", List.of(vc0));
+        var params = new TcManagedParameters(YConfiguration.wrap(m), null, null);
+        // equivalent to an "encryption" entry, without a Yamcs instance for the memento
+        params.sdlsSecurityAssociations.put(spi,
+                new UplinkManagedParameters.SdlsInfo(new SecurityAssociationAes256Gcm128(key, spi, 10, false), null));
+        params.getVcParams(0).encryptionSpi = spi;
+
+        fop1ph = new Cop1TcPacketHandler("test", "test", params.getVcParams(0), executor);
+        fop1ph.addMonitor(monitor);
+        fop1ph.setCommandHistoryPublisher(new TcpTcDataLinkTest.MyCmdHistPublisher(new Semaphore(0)));
+        fop1ph.setDataAvailableSemaphore(dataAvailable);
+        fop1ph.setTimeoutType(0);
+        fop1ph.setT1Initial(100);
+        fop1ph.setTransmissionLimit(3);
+        fop1ph.setVs(3);
+        fop1ph.initiateAD(false).get();
+        verifyState(1);
+
+        PreparedCommand pc = makeTc(false, 100, 89, 50);
+        byte[] binary = new byte[50];
+        Arrays.fill(binary, (byte) 0x41);
+        pc.setBinary(binary);
+        fop1ph.sendCommand(pc);
+
+        // first transmission, then (no CLCW) the T1 retransmission of the same frame
+        List<TcTransferFrame> l = new ArrayList<>();
+        List<byte[]> sent = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            List<TcTransferFrame> f = getFrames(1, 1000);
+            assertEquals(1, f.size());
+            l.add(f.get(0));
+            sent.add(f.get(0).getData().clone());
+        }
+        assertEquals(l.get(0).getVcFrameSeq(), l.get(1).getVcFrameSeq());
+
+        byte[][] ivs = new byte[2][];
+        for (int i = 0; i < 2; i++) {
+            TcTransferFrame tf = l.get(i);
+            var sa = new SecurityAssociationAes256Gcm128(key, spi, 10, false);
+            byte[] buf = sent.get(i);
+            int secHeaderStart = tf.getDataStart() - sa.getHeaderSize();
+            ivs[i] = Arrays.copyOfRange(buf, secHeaderStart + 2, secHeaderStart + sa.getHeaderSize());
+            var status = sa.processSecurity(buf, 0, secHeaderStart, tf.getDataEnd() + sa.getTrailerSize(),
+                    StandardAuthMask.TC(false, sa.securityHdrAuthMask()));
+            assertEquals(VerificationStatusCode.NoFailure, status);
+            // the decrypted data field starts with the command
+            assertArrayEquals(binary, Arrays.copyOfRange(buf, tf.getDataStart(), tf.getDataStart() + binary.length));
+        }
+        // and each transmission has its own IV
+        assertNotEquals(Arrays.toString(ivs[0]), Arrays.toString(ivs[1]));
+        fop1ph.terminateAD().get();
     }
 
     private void verifyState(int state) throws Exception {
